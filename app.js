@@ -257,11 +257,13 @@
     return {
       themeMode: "oled_dark",
       colorTheme: "teal",
+      customAccentHex: null,
       fontOption: "kalpurush",
       fontScale: 1.0,
       notificationsEnabled: true,
       defaultReminderOffsetMinutes: 0,
-      groupBy: "date"
+      groupBy: "date",
+      showGoogleCalendarEvents: true
     };
   }
 
@@ -320,7 +322,10 @@
     habitsSubTab: "week",
     habitCategory: null,
     hcalMonthDate: startOfDay(Date.now()),
-    hcalSelectedDayKey: toDayKey(Date.now())
+    hcalSelectedDayKey: toDayKey(Date.now()),
+    gcalEvents: [],
+    gcalSyncing: false,
+    gcalError: null
   };
 
   let toastTimer = null;
@@ -404,14 +409,19 @@
     const defaultReminderOffsetMinutes = Number.isFinite(remOff) ? Math.min(10080, Math.max(0, Math.round(remOff))) : 0;
     const groupBy = ["date", "folder", "tag"].includes(p.groupBy) ? p.groupBy : "date";
 
+    const customHexRaw = typeof p.customAccentHex === "string" ? p.customAccentHex.trim() : "";
+    const customAccentHex = /^#[0-9A-Fa-f]{6}$/.test(customHexRaw) ? customHexRaw.toUpperCase() : null;
+
     const preferences = {
       themeMode,
       colorTheme,
+      customAccentHex,
       fontOption,
       fontScale,
       notificationsEnabled: typeof p.notificationsEnabled === "boolean" ? p.notificationsEnabled : true,
       defaultReminderOffsetMinutes,
-      groupBy
+      groupBy,
+      showGoogleCalendarEvents: typeof p.showGoogleCalendarEvents === "boolean" ? p.showGoogleCalendarEvents : true
     };
 
     const folders = [];
@@ -677,10 +687,44 @@
     return mode === "light" ? "light" : "oled_dark";
   }
 
+  function isLightHex(hex) {
+    const clean = hex.replace("#", "");
+    const r = parseInt(clean.slice(0, 2), 16) || 0;
+    const g = parseInt(clean.slice(2, 4), 16) || 0;
+    const b = parseInt(clean.slice(4, 6), 16) || 0;
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 152;
+  }
+
+  function mixHex(hexA, hexB, t) {
+    const a = hexA.replace("#", "");
+    const b = hexB.replace("#", "");
+    const r = Math.round((parseInt(a.slice(0, 2), 16) || 0) * (1 - t) + (parseInt(b.slice(0, 2), 16) || 0) * t);
+    const g = Math.round((parseInt(a.slice(2, 4), 16) || 0) * (1 - t) + (parseInt(b.slice(2, 4), 16) || 0) * t);
+    const bl = Math.round((parseInt(a.slice(4, 6), 16) || 0) * (1 - t) + (parseInt(b.slice(4, 6), 16) || 0) * t);
+    return `#${[r, g, bl].map((v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, "0")).join("")}`;
+  }
+
   function applyThemeAndTypography() {
     const root = document.documentElement;
-    root.dataset.theme = resolvedTheme();
+    const isLight = resolvedTheme() === "light";
+    root.dataset.theme = isLight ? "light" : "oled_dark";
     root.dataset.accent = state.preferences.colorTheme;
+    const custom = state.preferences.customAccentHex;
+    if (custom && /^#[0-9A-Fa-f]{6}$/.test(custom)) {
+      const primary = isLight && isLightHex(custom) ? mixHex(custom, "#000000", 0.30) : custom;
+      const onPrimary = isLightHex(primary) ? "#0b0e11" : "#ffffff";
+      const container = isLight ? mixHex("#ffffff", primary, 0.16) : mixHex("#000000", primary, 0.22);
+      const onContainer = isLight ? mixHex(primary, "#000000", 0.50) : mixHex(primary, "#ffffff", 0.55);
+      root.style.setProperty("--primary", primary);
+      root.style.setProperty("--on-primary", onPrimary);
+      root.style.setProperty("--primary-container", container);
+      root.style.setProperty("--on-primary-container", onContainer);
+    } else {
+      root.style.removeProperty("--primary");
+      root.style.removeProperty("--on-primary");
+      root.style.removeProperty("--primary-container");
+      root.style.removeProperty("--on-primary-container");
+    }
     const fontKey = state.preferences.fontOption;
     const stack = (fontKey === "custom" && customFontName)
       ? `"${customFontName}", system-ui, sans-serif`
@@ -884,7 +928,10 @@
 
     const weekdays = el("div", { className: "dp-weekdays" },
       WEEKDAYS_SHORT.map((label, idx) =>
-        el("span", { className: idx === 0 ? "dp-sun" : "", textContent: label })
+        el("span", {
+          className: idx === 0 ? "dp-sun" : ((idx === 5 || idx === 6) ? "dp-holiday" : ""),
+          textContent: label
+        })
       )
     );
 
@@ -913,10 +960,12 @@
     cells.forEach((cell) => {
       const isSelected = Boolean(selectedKey) && cell.key === selectedKey;
       const isToday = cell.key === todayKey;
+      const dow = fromDayKey(cell.key).getDay();
+      const isHoliday = dow === 5 || dow === 6;
       grid.appendChild(
         el("button", {
           type: "button",
-          className: "dp-day" + (cell.outside ? " outside" : "") + (isToday ? " today" : "") + (isSelected ? " selected" : ""),
+          className: "dp-day" + (cell.outside ? " outside" : "") + (isHoliday && !isSelected && !isToday ? " holiday" : "") + (isToday ? " today" : "") + (isSelected ? " selected" : ""),
           onClick: () => {
             closeDatePicker();
             onSelect(cell.key);
@@ -2149,6 +2198,34 @@
       byDay.get(k).push(t);
     }
 
+    const showGCal = Boolean(state.preferences.showGoogleCalendarEvents);
+    const gcalConnected = Boolean(window.DayMarkCloud && window.DayMarkCloud.isGoogleCalendarConnected());
+    const visibleGCalEvents = showGCal ? ui.gcalEvents : [];
+
+    // Update Google Calendar bar inside calendar panel
+    const calConnectBtn = document.getElementById("btn-cal-gcal-connect");
+    const calToggleBtn = document.getElementById("btn-cal-gcal-toggle");
+    const calRefreshBtn = document.getElementById("btn-cal-gcal-refresh");
+    if (calConnectBtn && calToggleBtn && calRefreshBtn) {
+      calConnectBtn.classList.toggle("hidden", gcalConnected);
+      calConnectBtn.textContent = ui.gcalSyncing ? "Connecting Google Calendar..." : "+ Connect Google Calendar";
+      calConnectBtn.disabled = ui.gcalSyncing;
+      calToggleBtn.classList.toggle("hidden", !gcalConnected);
+      calToggleBtn.classList.toggle("active", showGCal);
+      calToggleBtn.textContent = showGCal ? "Google events: Shown" : "Google events: Hidden";
+      calRefreshBtn.classList.toggle("hidden", !gcalConnected);
+      calRefreshBtn.disabled = ui.gcalSyncing;
+    }
+
+    function gcalEventsForDayKey(dayKey) {
+      if (!visibleGCalEvents.length) return [];
+      const dayStart = startOfDay(fromDayKey(dayKey).getTime());
+      const dayEnd = dayStart + 86400000;
+      return visibleGCalEvents
+        .filter((ev) => ev.startMillis < dayEnd && ev.endMillis > dayStart)
+        .sort((a, b) => (a.isAllDay === b.isAllDay ? a.startMillis - b.startMillis : (a.isAllDay ? -1 : 1)));
+    }
+
     const grid = document.getElementById("cal-grid");
     clearChildren(grid);
 
@@ -2156,18 +2233,25 @@
       grid.appendChild(el("div", { className: "cal-cell empty" }));
     }
     for (let d = 1; d <= daysInMonth; d++) {
-      const k = toDayKey(new Date(year, month, d).getTime());
+      const dt = new Date(year, month, d);
+      const dow = dt.getDay();
+      const isHoliday = dow === 5 || dow === 6;
+      const k = toDayKey(dt.getTime());
       const dayTasks = byDay.get(k) || [];
       const activeDayTasks = dayTasks.filter((t) => t.status === "ACTIVE");
       const hasOverdueOrHigh = activeDayTasks.some((t) => isOverdue(t) || t.priority === "HIGH");
+      const dayGCal = gcalEventsForDayKey(k);
       const dots = [];
       for (let i = 0; i < Math.min(3, activeDayTasks.length); i++) {
         dots.push(el("span", { className: "cal-dot" + (hasOverdueOrHigh && i === 0 ? " overdue" : "") }));
       }
+      if (dayGCal.length > 0) {
+        dots.push(el("span", { className: "cal-dot gcal" }));
+      }
       grid.appendChild(
         el("button", {
           type: "button",
-          className: "cal-cell" + (k === todayKey ? " today" : "") + (k === ui.calSelectedDayKey ? " selected" : ""),
+          className: "cal-cell" + (isHoliday ? " holiday" : "") + (k === todayKey ? " today" : "") + (k === ui.calSelectedDayKey ? " selected" : ""),
           onClick: () => { ui.calSelectedDayKey = k; renderChrome(); renderCalendarView(); }
         }, [
           el("span", { textContent: String(d) }),
@@ -2177,12 +2261,40 @@
     }
 
     const agendaTasks = sortTasks(byDay.get(ui.calSelectedDayKey) || []);
+    const agendaGCal = gcalEventsForDayKey(ui.calSelectedDayKey);
     document.getElementById("agenda-date-label").textContent = formatFullDate(fromDayKey(ui.calSelectedDayKey));
     document.getElementById("agenda-count").textContent = `${agendaTasks.length} ${agendaTasks.length === 1 ? "task" : "tasks"}`;
 
+    const gcalSection = document.getElementById("agenda-gcal-section");
+    if (gcalSection) {
+      clearChildren(gcalSection);
+      gcalSection.classList.toggle("hidden", agendaGCal.length === 0);
+      if (agendaGCal.length > 0) {
+        gcalSection.appendChild(el("div", { className: "gcal-section-label", textContent: "Google Calendar" }));
+        agendaGCal.forEach((ev) => {
+          const accent = safeHex(ev.colorHex, "#38BDF8");
+          const timeText = ev.isAllDay
+            ? "All day"
+            : `${new Date(ev.startMillis).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} – ${new Date(ev.endMillis).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+          gcalSection.appendChild(
+            el("div", {
+              className: "gcal-event-card",
+              style: { background: hexAlpha(accent, 0.13) }
+            }, [
+              el("span", { className: "gcal-event-dot", style: { background: accent } }),
+              el("div", { style: { minWidth: "0" } }, [
+                el("div", { className: "gcal-event-title", textContent: ev.title }),
+                el("div", { className: "gcal-event-meta", textContent: ev.location ? `${timeText} · ${ev.location}` : timeText })
+              ])
+            ])
+          );
+        });
+      }
+    }
+
     const agendaEl = document.getElementById("agenda-tasks");
     clearChildren(agendaEl);
-    if (agendaTasks.length === 0) {
+    if (agendaTasks.length === 0 && agendaGCal.length === 0) {
       agendaEl.appendChild(
         el("div", { className: "empty-state", style: { padding: "26px 16px" } }, [
           el("p", { textContent: "No tasks on this date." })
@@ -2528,7 +2640,10 @@
       grid.appendChild(el("div", { className: "cal-cell empty" }));
     }
     for (let d = 1; d <= daysInMonth; d++) {
-      const k = toDayKey(new Date(year, month, d).getTime());
+      const dt = new Date(year, month, d);
+      const dow = dt.getDay();
+      const isHoliday = dow === 5 || dow === 6;
+      const k = toDayKey(dt.getTime());
       const dayLogs = monthLogs.filter((l) => l.dayKey === k);
       const dDone = dayLogs.filter((l) => l.status === "DONE").length;
       const dMiss = dayLogs.filter((l) => l.status === "MISSED").length;
@@ -2544,7 +2659,7 @@
       grid.appendChild(
         el("button", {
           type: "button",
-          className: "cal-cell" + (k === todayKey ? " today" : "") + (isSelected ? " selected" : ""),
+          className: "cal-cell" + (isHoliday && !isSelected ? " holiday" : "") + (k === todayKey ? " today" : "") + (isSelected ? " selected" : ""),
           style,
           onClick: () => { ui.hcalSelectedDayKey = k; renderHabitsCalendarPane(); }
         }, [
@@ -2687,15 +2802,16 @@
       c.classList.toggle("active", c.dataset.theme === state.preferences.themeMode);
     });
 
-    // Accent swatches
+    // Accent swatches + custom color wheel
+    const customAccent = state.preferences.customAccentHex;
     const activeTheme = ACCENT_THEMES.find((t) => t.id === state.preferences.colorTheme) || ACCENT_THEMES[0];
-    document.getElementById("accent-label").textContent = activeTheme.label;
+    document.getElementById("accent-label").textContent = customAccent ? customAccent : activeTheme.label;
     const swRow = document.getElementById("accent-swatch-row");
     clearChildren(swRow);
     const isLight = resolvedTheme() === "light";
     ACCENT_THEMES.forEach((t) => {
       const hex = isLight ? t.light : t.dark;
-      const selected = t.id === state.preferences.colorTheme;
+      const selected = !customAccent && t.id === state.preferences.colorTheme;
       swRow.appendChild(
         el("button", {
           type: "button",
@@ -2705,6 +2821,7 @@
           style: { background: hex, outline: selected ? "2px solid var(--on-surface)" : "none", outlineOffset: "2px" },
           onClick: () => {
             state.preferences.colorTheme = t.id;
+            state.preferences.customAccentHex = null;
             saveState();
             applyThemeAndTypography();
             renderSettings();
@@ -2712,6 +2829,67 @@
         }, selected ? "✓" : "")
       );
     });
+    const customInput = el("input", {
+      type: "color",
+      className: "swatch-custom-input",
+      "aria-label": "Choose custom theme color",
+      value: customAccent || (isLight ? activeTheme.light : activeTheme.dark)
+    });
+    customInput.addEventListener("input", (e) => {
+      const hex = String(e.target.value || "").toUpperCase();
+      if (/^#[0-9A-F]{6}$/.test(hex)) {
+        state.preferences.customAccentHex = hex;
+        document.getElementById("accent-label").textContent = hex;
+        applyThemeAndTypography();
+      }
+    });
+    customInput.addEventListener("change", () => {
+      saveState();
+      renderSettings();
+    });
+    const customWrap = el("label", {
+      className: "swatch-custom-label",
+      title: "Custom color",
+      style: customAccent ? {
+        background: customAccent,
+        outline: "2px solid var(--on-surface)",
+        outlineOffset: "2px"
+      } : {}
+    }, [
+      customAccent
+        ? el("span", {
+            style: { color: isLightHex(customAccent) ? "#0b0e11" : "#ffffff", fontSize: "0.78rem", fontWeight: "700", pointerEvents: "none" },
+            textContent: "✓"
+          })
+        : el("span", { className: "swatch-custom-inner", textContent: "+" }),
+      customInput
+    ]);
+    swRow.appendChild(customWrap);
+
+    // Google Calendar settings card sync
+    const gcalConnected = Boolean(window.DayMarkCloud && window.DayMarkCloud.isGoogleCalendarConnected());
+    const gcalStatusText = document.getElementById("gcal-status-text");
+    const gcalToggle = document.getElementById("gcal-show-toggle");
+    const gcalErrBox = document.getElementById("gcal-error-box");
+    const gcalConnectBtn = document.getElementById("btn-gcal-connect");
+    const gcalRefreshBtn = document.getElementById("btn-gcal-refresh");
+    const gcalDisconnectBtn = document.getElementById("btn-gcal-disconnect");
+    if (gcalStatusText && gcalToggle && gcalErrBox && gcalConnectBtn && gcalRefreshBtn && gcalDisconnectBtn) {
+      gcalToggle.checked = Boolean(state.preferences.showGoogleCalendarEvents);
+      gcalStatusText.textContent = ui.gcalSyncing
+        ? "Loading events…"
+        : (gcalConnected
+          ? `${ui.gcalEvents.length} events loaded for current range`
+          : "Connect your Google account to view events");
+      gcalErrBox.classList.toggle("hidden", !ui.gcalError);
+      gcalErrBox.textContent = ui.gcalError || "";
+      gcalConnectBtn.classList.toggle("hidden", gcalConnected);
+      gcalConnectBtn.textContent = ui.gcalSyncing ? "Connecting…" : "Connect Google Calendar";
+      gcalConnectBtn.disabled = ui.gcalSyncing;
+      gcalRefreshBtn.classList.toggle("hidden", !gcalConnected);
+      gcalRefreshBtn.disabled = ui.gcalSyncing;
+      gcalDisconnectBtn.classList.toggle("hidden", !gcalConnected);
+    }
 
     // Font dropdown + scale
     const fontSel = document.getElementById("font-select");
@@ -2915,7 +3093,7 @@
     const titleInput = el("input", {
       type: "text",
       className: "text-input",
-      placeholder: "Task title",
+      placeholder: "Task title (type >> for subtasks)",
       value: isEdit ? existing.title : (opts.title || "")
     });
     const dateField = createDatePickerField(initialDayKey, { allowClear: true });
@@ -3264,6 +3442,32 @@
             );
           });
         }
+        subInput.addEventListener("input", () => {
+          if (subInput.value.includes(">>")) {
+            const parts = subInput.value.split(">>");
+            parts.slice(0, -1).forEach((seg) => {
+              const clean = seg.trim().slice(0, 160);
+              if (clean && subtasks.length < 50) {
+                subtasks.push({ id: uid(), title: clean, completed: false });
+              }
+            });
+            subInput.value = parts[parts.length - 1].trimStart().slice(0, 160);
+            editorSubsHidden = false;
+            renderEditorSubtasks();
+          }
+        });
+        titleInput.addEventListener("input", () => {
+          if (titleInput.value.includes(">>")) {
+            const idx = titleInput.value.indexOf(">>");
+            const before = titleInput.value.slice(0, idx).trimEnd();
+            const after = titleInput.value.slice(idx + 2).trimStart().slice(0, 160);
+            titleInput.value = before;
+            editorSubsHidden = false;
+            if (after) subInput.value = after;
+            renderEditorSubtasks();
+            setTimeout(() => subInput.focus(), 10);
+          }
+        });
         renderEditorSubtasks();
         return el("div", { className: "field-group" }, [subHeader, subBody]);
       })(),
@@ -3366,6 +3570,7 @@
     let cur = safeHex(selectedHex, SWATCH_COLORS[0]);
     function draw() {
       clearChildren(row);
+      const isPreset = SWATCH_COLORS.some((h) => h.toLowerCase() === cur.toLowerCase());
       SWATCH_COLORS.forEach((hex) => {
         const active = hex.toLowerCase() === cur.toLowerCase();
         row.appendChild(
@@ -3377,6 +3582,37 @@
           }, active ? "✓" : "")
         );
       });
+      const picker = el("input", {
+        type: "color",
+        className: "swatch-custom-input",
+        "aria-label": "Choose custom color",
+        value: cur
+      });
+      picker.addEventListener("input", (e) => {
+        const hex = String(e.target.value || "").toUpperCase();
+        if (/^#[0-9A-F]{6}$/.test(hex)) {
+          cur = hex;
+          onSelect(hex);
+          wrap.style.background = hex;
+          wrap.style.outline = "2px solid var(--on-surface)";
+          wrap.style.outlineOffset = "2px";
+        }
+      });
+      picker.addEventListener("change", () => draw());
+      const wrap = el("label", {
+        className: "swatch-custom-label",
+        title: "Custom color",
+        style: !isPreset ? { background: cur, outline: "2px solid var(--on-surface)", outlineOffset: "2px" } : {}
+      }, [
+        !isPreset
+          ? el("span", {
+              style: { color: isLightHex(cur) ? "#0b0e11" : "#ffffff", fontSize: "0.78rem", fontWeight: "700", pointerEvents: "none" },
+              textContent: "✓"
+            })
+          : el("span", { className: "swatch-custom-inner", textContent: "+" }),
+        picker
+      ]);
+      row.appendChild(wrap);
     }
     draw();
     return row;
@@ -4066,9 +4302,94 @@
     showToast("Reset to default ProTik Firebase project");
   });
 
-  window.addEventListener("daymark-cloud-ready", bindCloudBridge);
-  if (window.DayMarkCloud) bindCloudBridge();
-  else if (window.location.protocol === "file:") {
+  // ---------------------------------------------------------------------------
+  // Google Calendar Integration Handlers
+  // ---------------------------------------------------------------------------
+  async function loadGCalEvents() {
+    if (!window.DayMarkCloud || !window.DayMarkCloud.isGoogleCalendarConnected()) return;
+    ui.gcalSyncing = true;
+    ui.gcalError = null;
+    if (ui.tab === "calendar") renderCalendarView();
+    if (ui.tab === "settings") renderSettings();
+    try {
+      const now = Date.now();
+      const timeMinIso = new Date(now - 90 * 86400000).toISOString();
+      const timeMaxIso = new Date(now + 180 * 86400000).toISOString();
+      const list = await window.DayMarkCloud.fetchGoogleCalendarEvents(timeMinIso, timeMaxIso);
+      ui.gcalEvents = list;
+      ui.gcalError = null;
+    } catch (err) {
+      ui.gcalError = (err && err.message) ? err.message : "Failed to load Google Calendar events.";
+    } finally {
+      ui.gcalSyncing = false;
+      if (ui.tab === "calendar") renderCalendarView();
+      if (ui.tab === "settings") renderSettings();
+    }
+  }
+
+  async function handleConnectGCal() {
+    if (!window.DayMarkCloud) {
+      showToast("Google Calendar requires opening this page via http(s).");
+      return;
+    }
+    ui.gcalSyncing = true;
+    ui.gcalError = null;
+    if (ui.tab === "calendar") renderCalendarView();
+    if (ui.tab === "settings") renderSettings();
+    try {
+      await window.DayMarkCloud.connectGoogleCalendar();
+      await loadGCalEvents();
+      showToast("Google Calendar connected");
+    } catch (err) {
+      ui.gcalSyncing = false;
+      ui.gcalError = (err && err.message) ? err.message : "Could not connect to Google Calendar.";
+      if (ui.tab === "calendar") renderCalendarView();
+      if (ui.tab === "settings") renderSettings();
+      showToast(ui.gcalError);
+    }
+  }
+
+  function handleDisconnectGCal() {
+    if (window.DayMarkCloud) window.DayMarkCloud.disconnectGoogleCalendar();
+    ui.gcalEvents = [];
+    ui.gcalError = null;
+    ui.gcalSyncing = false;
+    if (ui.tab === "calendar") renderCalendarView();
+    if (ui.tab === "settings") renderSettings();
+    showToast("Google Calendar disconnected");
+  }
+
+  function toggleShowGCalEvents(nextVal) {
+    state.preferences.showGoogleCalendarEvents = Boolean(nextVal);
+    saveState();
+    if (ui.tab === "calendar") renderCalendarView();
+    if (ui.tab === "settings") renderSettings();
+  }
+
+  const calGCalConnectEl = document.getElementById("btn-cal-gcal-connect");
+  if (calGCalConnectEl) calGCalConnectEl.addEventListener("click", handleConnectGCal);
+  const calGCalToggleEl = document.getElementById("btn-cal-gcal-toggle");
+  if (calGCalToggleEl) calGCalToggleEl.addEventListener("click", () => toggleShowGCalEvents(!state.preferences.showGoogleCalendarEvents));
+  const calGCalRefreshEl = document.getElementById("btn-cal-gcal-refresh");
+  if (calGCalRefreshEl) calGCalRefreshEl.addEventListener("click", loadGCalEvents);
+
+  const gcalShowToggleEl = document.getElementById("gcal-show-toggle");
+  if (gcalShowToggleEl) gcalShowToggleEl.addEventListener("change", (e) => toggleShowGCalEvents(e.target.checked));
+  const gcalConnectEl = document.getElementById("btn-gcal-connect");
+  if (gcalConnectEl) gcalConnectEl.addEventListener("click", handleConnectGCal);
+  const gcalRefreshEl = document.getElementById("btn-gcal-refresh");
+  if (gcalRefreshEl) gcalRefreshEl.addEventListener("click", loadGCalEvents);
+  const gcalDisconnectEl = document.getElementById("btn-gcal-disconnect");
+  if (gcalDisconnectEl) gcalDisconnectEl.addEventListener("click", handleDisconnectGCal);
+
+  window.addEventListener("daymark-cloud-ready", () => {
+    bindCloudBridge();
+    if (window.DayMarkCloud && window.DayMarkCloud.isGoogleCalendarConnected()) loadGCalEvents();
+  });
+  if (window.DayMarkCloud) {
+    bindCloudBridge();
+    if (window.DayMarkCloud.isGoogleCalendarConnected()) loadGCalEvents();
+  } else if (window.location.protocol === "file:") {
     renderCloudStatus({
       user: null,
       autoSyncEnabled: true,

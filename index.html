@@ -193,9 +193,14 @@
                 </button>
               </div>
               <div class="cal-weekdays">
-                <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+                <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span class="holiday">Fri</span><span class="holiday">Sat</span>
               </div>
               <div id="cal-grid" class="cal-grid"></div>
+              <div id="cal-gcal-bar" class="gcal-bar">
+                <button type="button" class="btn-soft small" id="btn-cal-gcal-connect">+ Connect Google Calendar</button>
+                <button type="button" class="chip hidden" id="btn-cal-gcal-toggle">Google events: Shown</button>
+                <button type="button" class="icon-btn sm hidden" id="btn-cal-gcal-refresh" title="Refresh Google Calendar events" aria-label="Refresh Google Calendar events">↻</button>
+              </div>
             </div>
 
             <div class="panel day-agenda-panel">
@@ -206,6 +211,7 @@
                 </div>
                 <button type="button" class="btn-primary small" id="btn-agenda-add">+ Add task</button>
               </div>
+              <div id="agenda-gcal-section" class="gcal-events-section hidden"></div>
               <div id="agenda-tasks" class="tasks-list"></div>
             </div>
           </div>
@@ -255,7 +261,7 @@
                   </button>
                 </div>
                 <div class="cal-weekdays">
-                  <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
+                  <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span class="holiday">F</span><span class="holiday">S</span>
                 </div>
                 <div id="hcal-grid" class="cal-grid"></div>
               </div>
@@ -462,6 +468,27 @@
                     <button type="button" class="btn-primary small" id="btn-fb-config-save">Save &amp; reconnect</button>
                   </div>
                 </div>
+              </div>
+            </div>
+
+            <!-- Google Calendar Integration -->
+            <div class="panel settings-card">
+              <h2>Google Calendar</h2>
+              <div class="space-between">
+                <div>
+                  <div class="item-title">Show Google Calendar events</div>
+                  <div class="subtitle" id="gcal-status-text">Connect your Google account to view events</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="gcal-show-toggle" checked />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div id="gcal-error-box" class="sync-error hidden" role="alert"></div>
+              <div class="row-gap">
+                <button type="button" class="btn-primary" id="btn-gcal-connect">Connect Google Calendar</button>
+                <button type="button" class="btn-soft small hidden" id="btn-gcal-refresh">Refresh</button>
+                <button type="button" class="btn-soft danger small hidden" id="btn-gcal-disconnect">Disconnect</button>
               </div>
             </div>
 

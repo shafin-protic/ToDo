@@ -776,6 +776,135 @@ async function resetConfig() {
   await initializeFirebase();
 }
 
+// ---------------------------------------------------------------------------
+// Google Calendar OAuth (calendar.readonly) & Events API
+// ---------------------------------------------------------------------------
+const GCAL_TOKEN_KEY = "protik_gcal_token_v1";
+const GCAL_SCOPE = "https://www.googleapis.com/auth/calendar.readonly";
+const GCAL_COLORS = {
+  "1": "#7986CB", "2": "#33B679", "3": "#8E24AA", "4": "#E67C73",
+  "5": "#F6BF26", "6": "#F4511E", "7": "#039BE5", "8": "#616161",
+  "9": "#3F51B5", "10": "#0B8043", "11": "#D50000"
+};
+
+function getStoredGCalToken() {
+  try {
+    const raw = sessionStorage.getItem(GCAL_TOKEN_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || !obj.token || (obj.expiresAt && Date.now() > obj.expiresAt)) {
+      sessionStorage.removeItem(GCAL_TOKEN_KEY);
+      return null;
+    }
+    return obj.token;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function setStoredGCalToken(token) {
+  try {
+    if (!token) {
+      sessionStorage.removeItem(GCAL_TOKEN_KEY);
+    } else {
+      sessionStorage.setItem(GCAL_TOKEN_KEY, JSON.stringify({
+        token,
+        expiresAt: Date.now() + 50 * 60 * 1000
+      }));
+    }
+  } catch (_err) {
+    // ignore
+  }
+}
+
+function isGoogleCalendarConnected() {
+  return Boolean(getStoredGCalToken());
+}
+
+function disconnectGoogleCalendar() {
+  setStoredGCalToken(null);
+}
+
+async function connectGoogleCalendar() {
+  if (!sdk || !authInstance) {
+    const ok = await initializeFirebase();
+    if (!ok) throw new Error("Firebase auth is not configured.");
+  }
+  const provider = new sdk.authMod.GoogleAuthProvider();
+  provider.addScope(GCAL_SCOPE);
+  provider.setCustomParameters({ prompt: "consent select_account" });
+  const result = await sdk.authMod.signInWithPopup(authInstance, provider);
+  const credential = sdk.authMod.GoogleAuthProvider.credentialFromResult(result);
+  const token = credential && credential.accessToken;
+  if (!token) {
+    throw new Error("Could not obtain Google Calendar access token.");
+  }
+  setStoredGCalToken(token);
+  return token;
+}
+
+async function fetchGoogleCalendarEvents(timeMinIso, timeMaxIso) {
+  const token = getStoredGCalToken();
+  if (!token) {
+    const err = new Error("Google Calendar is not connected.");
+    err.code = "gcal/not-connected";
+    throw err;
+  }
+  const url =
+    "https://www.googleapis.com/calendar/v3/calendars/primary/events" +
+    `?timeMin=${encodeURIComponent(timeMinIso)}` +
+    `&timeMax=${encodeURIComponent(timeMaxIso)}` +
+    "&singleEvents=true&orderBy=startTime&maxResults=250";
+
+  const resp = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json"
+    }
+  });
+  if (!resp.ok) {
+    if (resp.status === 401 || resp.status === 403) {
+      setStoredGCalToken(null);
+      const err = new Error("Google Calendar authorization expired. Please reconnect.");
+      err.code = "gcal/expired";
+      throw err;
+    }
+    throw new Error(`Failed to fetch Google Calendar events (${resp.status}).`);
+  }
+  const data = await resp.json();
+  const items = Array.isArray(data && data.items) ? data.items : [];
+  return items
+    .filter((ev) => ev && ev.status !== "cancelled" && ev.start)
+    .map((ev) => {
+      const isAllDay = Boolean(ev.start.date && !ev.start.dateTime);
+      let startMs = 0;
+      let endMs = 0;
+      if (isAllDay) {
+        const [sy, sm, sd] = String(ev.start.date).split("-").map(Number);
+        startMs = new Date(sy, (sm || 1) - 1, sd || 1, 0, 0, 0, 0).getTime();
+        if (ev.end && ev.end.date) {
+          const [ey, em, ed] = String(ev.end.date).split("-").map(Number);
+          endMs = new Date(ey, (em || 1) - 1, ed || 1, 0, 0, 0, 0).getTime();
+        } else {
+          endMs = startMs + 86400000;
+        }
+      } else {
+        startMs = Date.parse(ev.start.dateTime);
+        endMs = ev.end && ev.end.dateTime ? Date.parse(ev.end.dateTime) : startMs + 3600000;
+      }
+      return {
+        id: String(ev.id || ""),
+        title: String(ev.summary || "(No title)").trim(),
+        startMillis: startMs,
+        endMillis: endMs,
+        isAllDay,
+        location: String(ev.location || "").trim(),
+        colorHex: GCAL_COLORS[String(ev.colorId || "")] || "#38BDF8"
+      };
+    })
+    .filter((ev) => ev.id && Number.isFinite(ev.startMillis));
+}
+
 // Public bridge exposed for app.js
 window.DayMarkCloud = {
   configure(cbs) {
@@ -800,7 +929,11 @@ window.DayMarkCloud = {
   deleteFolder,
   upsertTag,
   deleteTag,
-  pushAllState
+  pushAllState,
+  isGoogleCalendarConnected,
+  connectGoogleCalendar,
+  disconnectGoogleCalendar,
+  fetchGoogleCalendarEvents
 };
 
 window.dispatchEvent(new CustomEvent("daymark-cloud-ready"));
