@@ -312,6 +312,8 @@
     selectedTagName: null,
     searchQuery: "",
     collapsedSections: new Set(),
+    collapsedSubtasks: loadCollapsedSubtasks(),
+    addingSubtaskForTaskId: null,
     calMonthDate: startOfDay(Date.now()),
     calSelectedDayKey: toDayKey(Date.now()),
     countdownCategory: null,
@@ -341,6 +343,40 @@
   // ---------------------------------------------------------------------------
   // Backup Validation & Serialization (100% Android BackupManager v1 compatible)
   // ---------------------------------------------------------------------------
+  function loadCollapsedSubtasks() {
+    try {
+      const raw = localStorage.getItem("daymark_collapsed_subtasks_v1");
+      if (!raw) return new Set();
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
+    } catch (_err) {
+      return new Set();
+    }
+  }
+
+  function saveCollapsedSubtasks() {
+    try {
+      localStorage.setItem("daymark_collapsed_subtasks_v1", JSON.stringify(Array.from(ui.collapsedSubtasks)));
+    } catch (_err) { /* ignore */ }
+  }
+
+  function sanitizeSubtasks(arr) {
+    if (!Array.isArray(arr)) return [];
+    const out = [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const title = String(item.title || "").trim().slice(0, 160);
+      if (!title) continue;
+      out.push({
+        id: String(item.id || "").trim().slice(0, 128) || uid(),
+        title,
+        completed: Boolean(item.completed)
+      });
+      if (out.length >= 50) break;
+    }
+    return out;
+  }
+
   function sanitizeStringList(arr) {
     if (!Array.isArray(arr)) return [];
     const seen = new Set();
@@ -453,6 +489,7 @@
           status: normalizeStatus(t.status),
           reminderEnabled: dueDateMillis !== null && Boolean(t.reminderEnabled),
           reminderOffsetMinutes: Number.isFinite(taskRem) ? Math.min(10080, Math.max(0, Math.round(taskRem))) : 0,
+          subtasks: sanitizeSubtasks(t.subtasks),
           createdAtMs: created,
           updatedAtMs: updated
         });
@@ -541,6 +578,7 @@
       tasks: state.tasks.map((t) => ({
         ...t,
         tags: [...t.tags],
+        subtasks: sanitizeSubtasks(t.subtasks),
         dueDateMillis: t.dueDateMillis === undefined ? null : t.dueDateMillis
       })),
       countdownCategories: [...state.countdownCategories],
@@ -623,6 +661,9 @@
     saveState();
     applyThemeAndTypography();
     renderAll();
+    if (window.DayMarkCloud) {
+      window.DayMarkCloud.pushAllState(state, replaceAll);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -710,6 +751,35 @@
     toastTimer = setTimeout(hideToast, actionLabel ? 5000 : 3000);
   }
 
+  // Minimal synthesized chime via Web Audio API (zero external audio files)
+  let sharedAudioCtx = null;
+  function playCompleteChime() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+      if (sharedAudioCtx.state === "suspended") sharedAudioCtx.resume();
+      const now = sharedAudioCtx.currentTime;
+      const playTone = (freq, startOffset, duration, peakGain) => {
+        const osc = sharedAudioCtx.createOscillator();
+        const gain = sharedAudioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + startOffset);
+        gain.gain.setValueAtTime(0.0001, now + startOffset);
+        gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+        osc.connect(gain);
+        gain.connect(sharedAudioCtx.destination);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + duration + 0.02);
+      };
+      playTone(587.33, 0, 0.16, 0.09);     // D5
+      playTone(880.0, 0.055, 0.22, 0.085); // A5
+    } catch (_err) {
+      // Ignore audio errors if blocked or unsupported
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Modal & Context Menu
   // ---------------------------------------------------------------------------
@@ -725,6 +795,7 @@
   }
 
   function closeModal() {
+    closeDatePicker();
     modalBackdrop.classList.add("hidden");
     clearChildren(modalCard);
   }
@@ -732,6 +803,211 @@
   modalBackdrop.addEventListener("mousedown", (e) => {
     if (e.target === modalBackdrop) closeModal();
   });
+
+  // ---------------------------------------------------------------------------
+  // Custom Sunday-First Calendar Date Picker Popover
+  // ---------------------------------------------------------------------------
+  const datePickerEl = document.getElementById("datepicker-popover");
+  let dpState = null;
+
+  function formatFriendlyDayKey(dayKey) {
+    if (!dayKey) return "No deadline";
+    const ms = fromDayKey(dayKey);
+    const diff = dayDiff(Date.now(), ms);
+    if (diff === 0) return "Today";
+    if (diff === 1) return "Tomorrow";
+    if (diff === -1) return "Yesterday";
+    return formatShortDate(ms);
+  }
+
+  function closeDatePicker() {
+    datePickerEl.classList.add("hidden");
+    clearChildren(datePickerEl);
+    dpState = null;
+  }
+
+  function positionDatePicker(anchorEl) {
+    if (!anchorEl) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const popRect = datePickerEl.getBoundingClientRect();
+    const margin = 8;
+    let top = rect.bottom + 6;
+    if (top + popRect.height > window.innerHeight - margin) {
+      const above = rect.top - popRect.height - 6;
+      top = above >= margin ? above : Math.max(margin, window.innerHeight - popRect.height - margin);
+    }
+    let left = rect.left;
+    if (left + popRect.width > window.innerWidth - margin) {
+      left = Math.max(margin, rect.right - popRect.width);
+    }
+    if (left < margin) left = margin;
+    datePickerEl.style.top = `${top}px`;
+    datePickerEl.style.left = `${left}px`;
+  }
+
+  function renderDatePicker() {
+    if (!dpState) return;
+    clearChildren(datePickerEl);
+    const { year, month, selectedKey, allowClear, onSelect, anchorEl } = dpState;
+    const monthDate = new Date(year, month, 1);
+    const todayKey = toDayKey(Date.now());
+    const firstWeekday = monthDate.getDay(); // 0 = Sunday
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const prevMonthDays = new Date(year, month, 0).getDate();
+
+    const header = el("div", { className: "dp-header" }, [
+      el("button", {
+        type: "button",
+        className: "icon-btn sm",
+        "aria-label": "Previous month",
+        onClick: () => {
+          dpState.month -= 1;
+          if (dpState.month < 0) { dpState.month = 11; dpState.year -= 1; }
+          renderDatePicker();
+        }
+      }, iconSvg(["m15 18-6-6 6-6"], 16)),
+      el("div", {
+        className: "dp-title",
+        textContent: monthDate.toLocaleDateString(undefined, { month: "long", year: "numeric" })
+      }),
+      el("button", {
+        type: "button",
+        className: "icon-btn sm",
+        "aria-label": "Next month",
+        onClick: () => {
+          dpState.month += 1;
+          if (dpState.month > 11) { dpState.month = 0; dpState.year += 1; }
+          renderDatePicker();
+        }
+      }, iconSvg(["m9 18 6-6-6-6"], 16))
+    ]);
+
+    const weekdays = el("div", { className: "dp-weekdays" },
+      WEEKDAYS_SHORT.map((label, idx) =>
+        el("span", { className: idx === 0 ? "dp-sun" : "", textContent: label })
+      )
+    );
+
+    const grid = el("div", { className: "dp-grid" });
+    const cells = [];
+    // Leading days from previous month (Sunday-first)
+    for (let i = firstWeekday - 1; i >= 0; i--) {
+      const d = prevMonthDays - i;
+      const py = month === 0 ? year - 1 : year;
+      const pm = month === 0 ? 11 : month - 1;
+      cells.push({ day: d, key: toDayKey(new Date(py, pm, d).getTime()), outside: true });
+    }
+    // Current month days
+    for (let d = 1; d <= daysInMonth; d++) {
+      cells.push({ day: d, key: toDayKey(new Date(year, month, d).getTime()), outside: false });
+    }
+    // Trailing days to complete 7-col rows (up to 42 for consistent height)
+    let nextDay = 1;
+    while (cells.length % 7 !== 0) {
+      const ny = month === 11 ? year + 1 : year;
+      const nm = month === 11 ? 0 : month + 1;
+      cells.push({ day: nextDay, key: toDayKey(new Date(ny, nm, nextDay).getTime()), outside: true });
+      nextDay++;
+    }
+
+    cells.forEach((cell) => {
+      const isSelected = Boolean(selectedKey) && cell.key === selectedKey;
+      const isToday = cell.key === todayKey;
+      grid.appendChild(
+        el("button", {
+          type: "button",
+          className: "dp-day" + (cell.outside ? " outside" : "") + (isToday ? " today" : "") + (isSelected ? " selected" : ""),
+          onClick: () => {
+            closeDatePicker();
+            onSelect(cell.key);
+          }
+        }, String(cell.day))
+      );
+    });
+
+    const footer = el("div", { className: "dp-footer" }, [
+      allowClear
+        ? el("button", {
+            type: "button",
+            className: "dp-foot-btn muted",
+            onClick: () => { closeDatePicker(); onSelect(""); }
+          }, "Clear")
+        : el("span"),
+      el("button", {
+        type: "button",
+        className: "dp-foot-btn",
+        onClick: () => { closeDatePicker(); onSelect(todayKey); }
+      }, "Today")
+    ]);
+
+    datePickerEl.appendChild(header);
+    datePickerEl.appendChild(weekdays);
+    datePickerEl.appendChild(grid);
+    datePickerEl.appendChild(footer);
+    datePickerEl.classList.remove("hidden");
+    positionDatePicker(anchorEl);
+  }
+
+  function openDatePicker(anchorEl, currentDayKey, opts) {
+    if (dpState && dpState.anchorEl === anchorEl && !datePickerEl.classList.contains("hidden")) {
+      closeDatePicker();
+      return;
+    }
+    const baseMs = currentDayKey ? fromDayKey(currentDayKey) : startOfDay(Date.now());
+    const base = new Date(baseMs);
+    dpState = {
+      anchorEl,
+      year: base.getFullYear(),
+      month: base.getMonth(),
+      selectedKey: currentDayKey || "",
+      allowClear: Boolean(opts && opts.allowClear),
+      onSelect: (opts && typeof opts.onSelect === "function") ? opts.onSelect : () => {}
+    };
+    renderDatePicker();
+  }
+
+  function createDatePickerField(initialDayKey, opts) {
+    let value = initialDayKey || "";
+    const allowClear = Boolean(opts && opts.allowClear);
+    const labelSpan = el("span", { textContent: formatFriendlyDayKey(value) });
+    const btn = el("button", {
+      type: "button",
+      className: "date-field-btn" + (!value ? " placeholder" : ""),
+      onClick: () => {
+        openDatePicker(btn, value, {
+          allowClear,
+          onSelect: (nextKey) => {
+            value = nextKey || "";
+            labelSpan.textContent = formatFriendlyDayKey(value);
+            btn.classList.toggle("placeholder", !value);
+            if (opts && typeof opts.onChange === "function") opts.onChange(value);
+          }
+        });
+      }
+    }, [
+      labelSpan,
+      iconSvg([
+        { tag: "rect", attrs: { x: "3", y: "4", width: "18", height: "17", rx: "3" } },
+        "M16 2v4M8 2v4M3 10h18"
+      ], 16)
+    ]);
+    return {
+      el: btn,
+      getValue: () => value,
+      setValue: (nextKey) => {
+        value = nextKey || "";
+        labelSpan.textContent = formatFriendlyDayKey(value);
+        btn.classList.toggle("placeholder", !value);
+      }
+    };
+  }
+
+  document.addEventListener("mousedown", (e) => {
+    if (!datePickerEl.classList.contains("hidden") && !datePickerEl.contains(e.target) && !(dpState && dpState.anchorEl && dpState.anchorEl.contains(e.target))) {
+      closeDatePicker();
+    }
+  });
+  window.addEventListener("resize", closeDatePicker);
 
   function openContextMenu(clientX, clientY, items) {
     clearChildren(contextMenu);
@@ -790,13 +1066,15 @@
     const exists = state.tags.some((t) => t.name.toLowerCase() === clean.toLowerCase());
     if (!exists) {
       const now = Date.now();
-      state.tags.push({
+      const newTag = {
         id: uid(),
         name: clean,
         colorHex: SWATCH_COLORS[state.tags.length % SWATCH_COLORS.length],
         createdAtMs: now,
         updatedAtMs: now
-      });
+      };
+      state.tags.push(newTag);
+      if (window.DayMarkCloud) window.DayMarkCloud.upsertTag(newTag);
     }
   }
 
@@ -913,12 +1191,24 @@
 
   const quickInput = document.getElementById("quick-add-input");
   const quickDateInput = document.getElementById("quick-add-date");
+  const quickDateBtn = document.getElementById("quick-add-date-btn");
+  const quickDateLabel = document.getElementById("quick-add-date-label");
   const quickSuggestions = document.getElementById("quick-suggestions");
 
+  function setQuickDate(dayKey) {
+    quickDateInput.value = dayKey || toDayKey(Date.now());
+    quickDateLabel.textContent = formatFriendlyDayKey(quickDateInput.value);
+  }
   function resetQuickDate() {
-    quickDateInput.value = toDayKey(Date.now());
+    setQuickDate(toDayKey(Date.now()));
   }
   resetQuickDate();
+  quickDateBtn.addEventListener("click", () => {
+    openDatePicker(quickDateBtn, quickDateInput.value, {
+      allowClear: false,
+      onSelect: (nextKey) => setQuickDate(nextKey)
+    });
+  });
 
   function updateQuickSuggestions() {
     const val = quickInput.value;
@@ -999,7 +1289,7 @@
     const { millis, hasDueTime } = combineDateAndTime(dueKey, "");
     const now = Date.now();
     parsed.tags.forEach(ensureTagExists);
-    state.tasks.unshift({
+    const newTask = {
       id: uid(),
       title,
       notes: "",
@@ -1013,8 +1303,10 @@
       reminderOffsetMinutes: state.preferences.defaultReminderOffsetMinutes,
       createdAtMs: now,
       updatedAtMs: now
-    });
+    };
+    state.tasks.unshift(newTask);
     saveState();
+    if (window.DayMarkCloud) window.DayMarkCloud.upsertTask(newTask);
     quickInput.value = "";
     quickSuggestions.classList.add("hidden");
     resetQuickDate();
@@ -1235,7 +1527,8 @@
         task.title,
         task.notes,
         folder ? folder.name : "",
-        task.tags.map((t) => "#" + t).join(" ")
+        task.tags.map((t) => "#" + t).join(" "),
+        Array.isArray(task.subtasks) ? task.subtasks.map((st) => st.title).join(" ") : ""
       ].join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -1260,8 +1553,31 @@
     const overdue = isOverdue(task);
     const today = task.dueDateMillis !== null && task.dueDateMillis !== undefined && dayDiff(Date.now(), task.dueDateMillis) === 0;
     const folder = getFolder(task.folderId);
+    const subtasks = sanitizeSubtasks(task.subtasks);
+    const hasSubtasks = subtasks.length > 0;
+    const completedSubCount = subtasks.filter((st) => st.completed).length;
+    const isSubtasksCollapsed = ui.collapsedSubtasks.has(task.id);
+    const isAddingSub = ui.addingSubtaskForTaskId === task.id;
 
     const metaChildren = [];
+    if (hasSubtasks) {
+      const allSubsDone = completedSubCount === subtasks.length;
+      metaChildren.push(
+        el("button", {
+          type: "button",
+          className: "meta-pill subtask-pill" + (allSubsDone ? " all-done" : ""),
+          title: isSubtasksCollapsed ? "Show subtasks" : "Hide subtasks",
+          "aria-label": isSubtasksCollapsed ? "Show subtasks" : "Hide subtasks",
+          onClick: (e) => {
+            e.stopPropagation();
+            if (ui.collapsedSubtasks.has(task.id)) ui.collapsedSubtasks.delete(task.id);
+            else ui.collapsedSubtasks.add(task.id);
+            saveCollapsedSubtasks();
+            renderAll();
+          }
+        }, `${isSubtasksCollapsed ? "▸" : "▾"} ${completedSubCount}/${subtasks.length}`)
+      );
+    }
     if (task.dueDateMillis !== null && task.dueDateMillis !== undefined) {
       metaChildren.push(
         el("span", {
@@ -1306,17 +1622,102 @@
     if (task.status === "SKIPPED") {
       metaChildren.push(el("span", { className: "meta-pill skipped-text", textContent: "Skipped" }));
     } else if (task.status === "ARCHIVED") {
-      metaChildren.push(el("span", { className: "meta-pill", textContent: "Archived" }));
+      metaChildren.push(el("span", { className: "meta-pill overdue", textContent: "Archived" }));
     }
 
-    const toggleComplete = () => {
-      task.status = isDone ? "ACTIVE" : "COMPLETED";
+    let completingNow = false;
+    let cardEl = null;
+    let tickBtnEl = null;
+    let titleEl = null;
+
+    const commitToggleComplete = () => {
+      task.status = task.status === "ACTIVE" ? "COMPLETED" : "ACTIVE";
       task.updatedAtMs = Date.now();
       saveState();
+      if (window.DayMarkCloud) window.DayMarkCloud.updateTaskStatus(task.id, task.status);
+      renderAll();
+    };
+
+    const toggleComplete = () => {
+      if (completingNow) return;
+      if (task.status === "ACTIVE") {
+        completingNow = true;
+        playCompleteChime();
+        if (tickBtnEl) {
+          tickBtnEl.classList.add("tick-pop");
+          tickBtnEl.textContent = "✓";
+        }
+        if (cardEl) cardEl.classList.add("completing");
+        if (titleEl) titleEl.classList.add("muted");
+        setTimeout(() => {
+          commitToggleComplete();
+        }, 260);
+      } else {
+        commitToggleComplete();
+      }
+    };
+
+    const toggleSubtaskItem = (subId) => {
+      const list = sanitizeSubtasks(task.subtasks);
+      const nextList = list.map((st) => st.id === subId ? { ...st, completed: !st.completed } : st);
+      const allDone = nextList.length > 0 && nextList.every((st) => st.completed);
+      let nextStatus = null;
+      if (allDone && task.status === "ACTIVE") nextStatus = "COMPLETED";
+      else if (!allDone && task.status === "COMPLETED") nextStatus = "ACTIVE";
+
+      const commit = () => {
+        task.subtasks = nextList;
+        if (nextStatus) task.status = nextStatus;
+        task.updatedAtMs = Date.now();
+        saveState();
+        if (window.DayMarkCloud) window.DayMarkCloud.updateTaskSubtasks(task.id, nextList, nextStatus);
+        renderAll();
+        if (nextStatus === "COMPLETED") showToast("All subtasks done — task completed");
+        else if (nextStatus === "ACTIVE") showToast("Task moved back to active");
+      };
+
+      if (nextStatus === "COMPLETED") {
+        playCompleteChime();
+        if (cardEl) cardEl.classList.add("completing");
+        setTimeout(commit, 220);
+      } else {
+        commit();
+      }
+    };
+
+    const addInlineSubtask = (rawTitle) => {
+      const clean = String(rawTitle || "").trim().slice(0, 160);
+      if (!clean) return;
+      const list = sanitizeSubtasks(task.subtasks);
+      if (list.length >= 50) return;
+      list.push({ id: uid(), title: clean, completed: false });
+      task.subtasks = list;
+      const nextStatus = task.status === "COMPLETED" ? "ACTIVE" : null;
+      if (nextStatus) task.status = nextStatus;
+      task.updatedAtMs = Date.now();
+      ui.collapsedSubtasks.delete(task.id);
+      saveCollapsedSubtasks();
+      ui.addingSubtaskForTaskId = null;
+      saveState();
+      if (window.DayMarkCloud) window.DayMarkCloud.updateTaskSubtasks(task.id, list, nextStatus);
+      renderAll();
+    };
+
+    const openInlineSubtaskInput = () => {
+      ui.collapsedSubtasks.delete(task.id);
+      saveCollapsedSubtasks();
+      ui.addingSubtaskForTaskId = task.id;
       renderAll();
     };
 
     const actions = [
+      el("button", {
+        type: "button",
+        className: "icon-btn sm",
+        title: "Add subtask",
+        "aria-label": "Add subtask",
+        onClick: openInlineSubtaskInput
+      }, iconSvg(["M12 5v14", "M5 12h14"], 14)),
       el("button", {
         type: "button",
         className: "icon-btn sm",
@@ -1354,36 +1755,118 @@
       }, iconSvg(["M3 6h18", "M8 6V4h8v2", "M19 6l-1 14H6L5 6"], 14))
     ];
 
-    return el("article", {
-      className: "task-card",
-      onContextMenu: (e) => {
-        e.preventDefault();
-        openContextMenu(e.clientX, e.clientY, [
-          { label: isDone ? "Mark active" : "Mark completed", icon: isDone ? "↩️" : "✓", onClick: toggleComplete },
-          { label: "Tags & priority", icon: "🏷️", onClick: () => openQuickTagPriorityModal(task) },
-          { label: "Edit task", icon: "✏️", onClick: () => openTaskEditorModal(task) },
-          { label: task.status === "SKIPPED" ? "Restore active" : "Skip task", icon: "⏭", onClick: () => setTaskStatus(task, task.status === "SKIPPED" ? "ACTIVE" : "SKIPPED") },
-          { label: task.status === "ARCHIVED" ? "Unarchive" : "Archive", icon: "📦", onClick: () => setTaskStatus(task, task.status === "ARCHIVED" ? "ACTIVE" : "ARCHIVED") },
-          { label: "Delete", icon: "🗑️", danger: true, onClick: () => deleteTaskWithUndo(task) }
-        ]);
-      }
-    }, [
-      el("button", {
+    const showTick = task.status === "ACTIVE" || isDone;
+    const statusCardClass = task.status === "ARCHIVED"
+      ? " archived"
+      : (task.status === "SKIPPED" ? " skipped" : "");
+
+    if (showTick) {
+      tickBtnEl = el("button", {
         type: "button",
         className: "task-tick" + (isDone ? " done" : ""),
         title: isDone ? "Mark active" : "Complete task",
         "aria-label": isDone ? "Mark active" : "Complete task",
         onClick: toggleComplete
-      }, "✓"),
-      el("div", {
-        className: "task-body",
-        onClick: () => openTaskEditorModal(task)
-      }, [
-        el("div", { className: "task-title" + (isMuted ? " muted" : ""), textContent: task.title }),
-        metaChildren.length ? el("div", { className: "task-meta" }, metaChildren) : null
+      }, "✓");
+    }
+
+    titleEl = el("div", {
+      className: "task-title" + (isDone ? " muted" : ""),
+      textContent: task.title
+    });
+
+    let subtasksPanel = null;
+    if ((hasSubtasks && !isSubtasksCollapsed) || isAddingSub) {
+      const panelChildren = subtasks.map((st) =>
+        el("div", { className: "subtask-row" }, [
+          el("button", {
+            type: "button",
+            className: "subtask-tick" + (st.completed ? " done" : ""),
+            title: st.completed ? "Mark subtask active" : "Complete subtask",
+            "aria-label": st.completed ? "Mark subtask active" : "Complete subtask",
+            onClick: (e) => { e.stopPropagation(); toggleSubtaskItem(st.id); }
+          }, st.completed ? "✓" : ""),
+          el("span", {
+            className: "subtask-title" + (st.completed ? " done" : ""),
+            textContent: st.title,
+            onClick: (e) => { e.stopPropagation(); toggleSubtaskItem(st.id); }
+          })
+        ])
+      );
+      if (isAddingSub) {
+        const subInput = el("input", {
+          type: "text",
+          className: "text-input subtask-inline-input",
+          placeholder: "New subtask title (Enter to add)"
+        });
+        subInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            addInlineSubtask(subInput.value);
+          } else if (e.key === "Escape") {
+            ui.addingSubtaskForTaskId = null;
+            renderAll();
+          }
+        });
+        panelChildren.push(
+          el("div", { className: "subtask-inline-add" }, [
+            subInput,
+            el("button", { type: "button", className: "btn-soft small", onClick: () => addInlineSubtask(subInput.value) }, "Add"),
+            el("button", { type: "button", className: "btn-text small-pad", onClick: () => { ui.addingSubtaskForTaskId = null; renderAll(); } }, "Cancel")
+          ])
+        );
+        setTimeout(() => subInput.focus(), 10);
+      }
+      subtasksPanel = el("div", {
+        className: "subtasks-panel" + (showTick ? "" : " no-tick")
+      }, panelChildren);
+    }
+
+    const ctxItems = [
+      { label: isDone ? "Mark active" : (task.status === "ACTIVE" ? "Mark completed" : "Restore active"), icon: isDone ? "↩️" : "✓", onClick: toggleComplete },
+      { label: "Add subtask", icon: "➕", onClick: openInlineSubtaskInput }
+    ];
+    if (hasSubtasks) {
+      ctxItems.push({
+        label: isSubtasksCollapsed ? "Show subtasks" : "Hide subtasks",
+        icon: isSubtasksCollapsed ? "▸" : "▾",
+        onClick: () => {
+          if (ui.collapsedSubtasks.has(task.id)) ui.collapsedSubtasks.delete(task.id);
+          else ui.collapsedSubtasks.add(task.id);
+          saveCollapsedSubtasks();
+          renderAll();
+        }
+      });
+    }
+    ctxItems.push(
+      { label: "Tags & priority", icon: "🏷️", onClick: () => openQuickTagPriorityModal(task) },
+      { label: "Edit task", icon: "✏️", onClick: () => openTaskEditorModal(task) },
+      { label: task.status === "SKIPPED" ? "Restore active" : "Skip task", icon: "⏭", onClick: () => setTaskStatus(task, task.status === "SKIPPED" ? "ACTIVE" : "SKIPPED") },
+      { label: task.status === "ARCHIVED" ? "Unarchive" : "Archive", icon: "📦", onClick: () => setTaskStatus(task, task.status === "ARCHIVED" ? "ACTIVE" : "ARCHIVED") },
+      { label: "Delete", icon: "🗑️", danger: true, onClick: () => deleteTaskWithUndo(task) }
+    );
+
+    cardEl = el("article", {
+      className: "task-card" + statusCardClass,
+      onContextMenu: (e) => {
+        e.preventDefault();
+        openContextMenu(e.clientX, e.clientY, ctxItems);
+      }
+    }, [
+      el("div", { className: "task-card-main" }, [
+        tickBtnEl,
+        el("div", {
+          className: "task-body",
+          onClick: () => openTaskEditorModal(task)
+        }, [
+          titleEl,
+          metaChildren.length ? el("div", { className: "task-meta" }, metaChildren) : null
+        ]),
+        el("div", { className: "task-actions" }, actions)
       ]),
-      el("div", { className: "task-actions" }, actions)
+      subtasksPanel
     ]);
+    return cardEl;
   }
 
   function setTaskStatus(task, nextStatus) {
@@ -1391,12 +1874,14 @@
     task.status = nextStatus;
     task.updatedAtMs = Date.now();
     saveState();
+    if (window.DayMarkCloud) window.DayMarkCloud.updateTaskStatus(task.id, nextStatus);
     renderAll();
     const label = nextStatus === "ACTIVE" ? "Task restored" : `Task marked ${nextStatus.toLowerCase()}`;
     showToast(label, "Undo", () => {
       task.status = prev;
       task.updatedAtMs = Date.now();
       saveState();
+      if (window.DayMarkCloud) window.DayMarkCloud.updateTaskStatus(task.id, prev);
       renderAll();
     });
   }
@@ -1406,26 +1891,35 @@
     if (idx === -1) return;
     const removed = state.tasks.splice(idx, 1)[0];
     saveState();
+    if (window.DayMarkCloud) window.DayMarkCloud.deleteTask(removed.id);
     renderAll();
     showToast("Task deleted", "Undo", () => {
       state.tasks.splice(Math.min(idx, state.tasks.length), 0, removed);
       saveState();
+      if (window.DayMarkCloud) window.DayMarkCloud.upsertTask(removed);
       renderAll();
     });
   }
 
   function renderTasksView() {
-    // Summary stats (always over ACTIVE tasks)
+    // Summary stats
     const active = state.tasks.filter((t) => t.status === "ACTIVE");
+    const completed = state.tasks.filter((t) => t.status === "COMPLETED");
     const dueCount = active.filter(isOverdue).length;
     const todayCount = active.filter((t) => t.dueDateMillis !== null && t.dueDateMillis !== undefined && dayDiff(Date.now(), t.dueDateMillis) === 0).length;
     const upcomingCount = active.filter((t) => t.dueDateMillis !== null && t.dueDateMillis !== undefined && dayDiff(Date.now(), t.dueDateMillis) > 0).length;
     document.getElementById("stat-due").textContent = String(dueCount);
     document.getElementById("stat-today").textContent = String(todayCount);
     document.getElementById("stat-upcoming").textContent = String(upcomingCount);
+    document.getElementById("stat-completed").textContent = String(completed.length);
 
     document.querySelectorAll("#task-stats-row .stat-card").forEach((card) => {
-      card.classList.toggle("selected", ui.statFilter === card.dataset.stat);
+      const stat = card.dataset.stat;
+      const isSelected = stat === "COMPLETED"
+        ? ui.statusFilter === "COMPLETED"
+        : ui.statFilter === stat;
+      card.classList.toggle("selected", isSelected);
+      if (stat === "COMPLETED") card.classList.toggle("completed-card", completed.length > 0);
     });
 
     // Active filter pills
@@ -1613,8 +2107,14 @@
 
   document.querySelectorAll("#task-stats-row .stat-card").forEach((card) => {
     card.addEventListener("click", () => {
-      ui.statFilter = ui.statFilter === card.dataset.stat ? null : card.dataset.stat;
-      ui.statusFilter = "ACTIVE";
+      const stat = card.dataset.stat;
+      if (stat === "COMPLETED") {
+        ui.statFilter = null;
+        ui.statusFilter = ui.statusFilter === "COMPLETED" ? "ACTIVE" : "COMPLETED";
+      } else {
+        ui.statFilter = ui.statFilter === stat ? null : stat;
+        ui.statusFilter = "ACTIVE";
+      }
       renderTasksView();
     });
   });
@@ -2337,7 +2837,7 @@
       showToast("Grant notification permission first.");
       return;
     }
-    new Notification("DayMark", { body: "Reminders are working on desktop!" });
+    new Notification("ProTik", { body: "Reminders are working on desktop!" });
   });
 
   // Export / Import JSON
@@ -2348,7 +2848,7 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `daymark-backup-${toDayKey(Date.now())}.json`;
+      a.download = `protik-backup-${toDayKey(Date.now())}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -2382,7 +2882,7 @@
         if (!root || typeof root !== "object") throw new Error("Invalid JSON.");
         const knownKeys = ["tasks", "folders", "tags", "countdowns", "countdownCategories", "habits", "habitCategories", "habitLogs", "preferences"];
         if (!knownKeys.some((k) => Object.prototype.hasOwnProperty.call(root, k))) {
-          throw new Error("This JSON file does not contain DayMark backup data.");
+          throw new Error("This JSON file does not contain ProTik backup data.");
         }
         const parsed = sanitizeBackupObject(root, { allowEmptyFolders: true });
         openImportConfirmModal(parsed);
@@ -2402,6 +2902,8 @@
     const opts = prefill || {};
     let selectedPriority = isEdit ? existing.priority : (opts.priority || "NONE");
     let tags = isEdit ? [...existing.tags] : [...(opts.tags || [])];
+    let subtasks = isEdit ? sanitizeSubtasks(existing.subtasks).map((s) => ({ ...s })) : [];
+    let editorSubsHidden = false;
     let notesVisible = false;
     let showTagInput = false;
 
@@ -2416,11 +2918,8 @@
       placeholder: "Task title",
       value: isEdit ? existing.title : (opts.title || "")
     });
-    const dateInput = el("input", {
-      type: "date",
-      className: "text-input",
-      value: initialDayKey
-    });
+    const dateField = createDatePickerField(initialDayKey, { allowClear: true });
+    const dateInput = dateField.el;
     const timeInput = el("input", {
       type: "time",
       className: "text-input",
@@ -2568,7 +3067,7 @@
         showToast("Please enter a task title.");
         return;
       }
-      const dueKey = dateInput.value;
+      const dueKey = dateField.getValue();
       let dueDateMillis = null;
       let hasDueTime = false;
       if (dueKey) {
@@ -2577,6 +3076,16 @@
         hasDueTime = combined.hasDueTime;
       }
       tags.forEach(ensureTagExists);
+      const cleanSubs = sanitizeSubtasks(subtasks);
+      const allSubsDone = cleanSubs.length > 0 && cleanSubs.every((s) => s.completed);
+      let effectiveStatus = isEdit ? existing.status : (allSubsDone ? "COMPLETED" : "ACTIVE");
+      let autoCompleted = false;
+      if (isEdit && existing.status === "ACTIVE" && allSubsDone) {
+        effectiveStatus = "COMPLETED";
+        autoCompleted = true;
+      } else if (isEdit && existing.status === "COMPLETED" && cleanSubs.length > 0 && !allSubsDone) {
+        effectiveStatus = "ACTIVE";
+      }
       const now = Date.now();
       const payload = {
         title,
@@ -2588,30 +3097,38 @@
         priority: selectedPriority,
         reminderEnabled: dueDateMillis !== null && reminderCheck.checked,
         reminderOffsetMinutes: Number(reminderSelect.value) || 0,
+        subtasks: cleanSubs,
+        status: effectiveStatus,
         updatedAtMs: now
       };
+      let savedTask;
       if (isEdit) {
         Object.assign(existing, payload);
+        savedTask = existing;
       } else {
-        state.tasks.unshift({
+        savedTask = {
           id: uid(),
-          status: "ACTIVE",
           createdAtMs: now,
           ...payload
-        });
+        };
+        state.tasks.unshift(savedTask);
       }
       saveState();
+      if (window.DayMarkCloud) window.DayMarkCloud.upsertTask(savedTask);
       closeModal();
+      if (autoCompleted) {
+        playCompleteChime();
+      }
       if (typeof opts.onSaved === "function") opts.onSaved();
       renderAll();
-      showToast(isEdit ? "Task saved" : "Task created");
+      showToast(autoCompleted ? "All subtasks done — task completed" : (isEdit ? "Task saved" : "Task created"));
     }
 
     // Enter jumps to next field instead of staying trapped
     const fieldOrder = [titleInput, dateInput, timeInput, folderSelect];
     fieldOrder.forEach((ctrl, idx) => {
       ctrl.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" && ctrl !== dateInput) {
           e.preventDefault();
           if (idx < fieldOrder.length - 1) {
             fieldOrder[idx + 1].focus();
@@ -2673,6 +3190,83 @@
         el("div", null, [notesToggleBtn]),
         notesWrap
       ]),
+      (() => {
+        const subHeader = el("div", { className: "space-between" });
+        const subListEl = el("div", { className: "editor-subtasks" });
+        const subInput = el("input", {
+          type: "text",
+          className: "text-input",
+          placeholder: "Add a subtask & press Enter"
+        });
+        function addEditorSubtask() {
+          const clean = subInput.value.trim().slice(0, 160);
+          if (clean && subtasks.length < 50) {
+            subtasks.push({ id: uid(), title: clean, completed: false });
+            subInput.value = "";
+            editorSubsHidden = false;
+            renderEditorSubtasks();
+          }
+        }
+        subInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") { e.preventDefault(); addEditorSubtask(); }
+        });
+        const subBody = el("div", { className: "field-group" }, [
+          subListEl,
+          el("div", { className: "subtask-inline-add" }, [
+            subInput,
+            el("button", { type: "button", className: "btn-soft small", onClick: addEditorSubtask }, "+ Add")
+          ])
+        ]);
+        function renderEditorSubtasks() {
+          clearChildren(subHeader);
+          const doneC = subtasks.filter((s) => s.completed).length;
+          const labelBtn = el("button", {
+            type: "button",
+            className: "btn-text small-pad field-label",
+            onClick: () => {
+              if (!subtasks.length) return;
+              editorSubsHidden = !editorSubsHidden;
+              renderEditorSubtasks();
+            }
+          }, subtasks.length ? `${editorSubsHidden ? "▸" : "▾"} Subtasks (${doneC}/${subtasks.length})` : "Subtasks");
+          subHeader.appendChild(labelBtn);
+          if (subtasks.length) {
+            subHeader.appendChild(
+              el("button", {
+                type: "button",
+                className: "btn-text small-pad",
+                onClick: () => { editorSubsHidden = !editorSubsHidden; renderEditorSubtasks(); }
+              }, editorSubsHidden ? "Show" : "Hide")
+            );
+          }
+          subBody.classList.toggle("hidden", editorSubsHidden);
+          clearChildren(subListEl);
+          subtasks.forEach((st, idx) => {
+            subListEl.appendChild(
+              el("div", { className: "editor-subtask-row" }, [
+                el("button", {
+                  type: "button",
+                  className: "subtask-tick" + (st.completed ? " done" : ""),
+                  "aria-label": st.completed ? "Mark subtask active" : "Complete subtask",
+                  onClick: () => { subtasks[idx].completed = !subtasks[idx].completed; renderEditorSubtasks(); }
+                }, st.completed ? "✓" : ""),
+                el("span", {
+                  className: "subtask-title" + (st.completed ? " done" : ""),
+                  textContent: st.title
+                }),
+                el("button", {
+                  type: "button",
+                  className: "icon-btn sm danger",
+                  "aria-label": "Remove subtask",
+                  onClick: () => { subtasks.splice(idx, 1); renderEditorSubtasks(); }
+                }, "×")
+              ])
+            );
+          });
+        }
+        renderEditorSubtasks();
+        return el("div", { className: "field-group" }, [subHeader, subBody]);
+      })(),
       el("div", { className: "modal-footer" }, [
         el("button", { type: "button", className: "btn-text", onClick: closeModal }, "Cancel")
       ])
@@ -2747,6 +3341,7 @@
             task.tags = selectedTags;
             task.updatedAtMs = Date.now();
             saveState();
+            if (window.DayMarkCloud) window.DayMarkCloud.upsertTask(task);
             closeModal();
             renderAll();
           }
@@ -2821,16 +3416,17 @@
       ...state.countdownCategories.map((c) => el("option", { value: c }, c))
     ]);
     catSelect.value = isEdit ? (existing.category || "") : (ui.countdownCategory || "");
-    const dateInput = el("input", {
-      type: "date",
-      className: "text-input",
-      value: isEdit ? toDayKey(existing.targetDateMillis) : toDayKey(Date.now() + 7 * DAY_MS)
-    });
+    const dateField = createDatePickerField(
+      isEdit ? toDayKey(existing.targetDateMillis) : toDayKey(Date.now() + 7 * DAY_MS),
+      { allowClear: false }
+    );
+    const dateInput = dateField.el;
 
     function save() {
       const title = titleInput.value.trim().slice(0, 80);
-      if (!title || !dateInput.value) { titleInput.focus(); return; }
-      const targetMs = fromDayKey(dateInput.value);
+      const selectedDateKey = dateField.getValue();
+      if (!title || !selectedDateKey) { titleInput.focus(); return; }
+      const targetMs = fromDayKey(selectedDateKey);
       if (isEdit) {
         existing.title = title;
         existing.category = catSelect.value;
@@ -3031,13 +3627,15 @@
       const name = nameInput.value.trim().slice(0, 50);
       if (!name) return;
       const now = Date.now();
+      let savedFolder;
       if (isEdit) {
         existing.name = name;
         existing.iconKey = emoji;
         existing.colorHex = colorHex;
         existing.updatedAtMs = now;
+        savedFolder = existing;
       } else {
-        state.folders.push({
+        savedFolder = {
           id: uid(),
           name,
           iconKey: emoji,
@@ -3045,9 +3643,11 @@
           sortOrder: state.folders.length,
           createdAtMs: now,
           updatedAtMs: now
-        });
+        };
+        state.folders.push(savedFolder);
       }
       saveState();
+      if (window.DayMarkCloud) window.DayMarkCloud.upsertFolder(savedFolder);
       closeModal();
       renderAll();
     }
@@ -3072,10 +3672,18 @@
   }
 
   function deleteFolder(folder) {
+    const affectedTasks = state.tasks.filter((t) => t.folderId === folder.id);
     state.folders = state.folders.filter((f) => f.id !== folder.id);
-    state.tasks.forEach((t) => { if (t.folderId === folder.id) t.folderId = ""; });
+    affectedTasks.forEach((t) => {
+      t.folderId = "";
+      t.updatedAtMs = Date.now();
+    });
     if (ui.selectedFolderId === folder.id) ui.selectedFolderId = null;
     saveState();
+    if (window.DayMarkCloud) {
+      window.DayMarkCloud.deleteFolder(folder.id);
+      affectedTasks.forEach((t) => window.DayMarkCloud.upsertTask(t));
+    }
     renderAll();
     showToast(`Deleted folder "${folder.name}"`);
   }
@@ -3094,14 +3702,21 @@
       const name = nameInput.value.trim().replace(/^#+/, "").slice(0, 32);
       if (!name) return;
       const now = Date.now();
+      let savedTag = null;
+      const renamedTasks = [];
       if (isEdit) {
         const oldName = existing.name;
         existing.name = name;
         existing.colorHex = colorHex;
         existing.updatedAtMs = now;
+        savedTag = existing;
         if (oldName.toLowerCase() !== name.toLowerCase()) {
           state.tasks.forEach((t) => {
-            t.tags = t.tags.map((tn) => tn.toLowerCase() === oldName.toLowerCase() ? name : tn);
+            if (t.tags.some((tn) => tn.toLowerCase() === oldName.toLowerCase())) {
+              t.tags = t.tags.map((tn) => tn.toLowerCase() === oldName.toLowerCase() ? name : tn);
+              t.updatedAtMs = now;
+              renamedTasks.push(t);
+            }
           });
           if (ui.selectedTagName && ui.selectedTagName.toLowerCase() === oldName.toLowerCase()) {
             ui.selectedTagName = name;
@@ -3109,10 +3724,15 @@
         }
       } else {
         if (!state.tags.some((t) => t.name.toLowerCase() === name.toLowerCase())) {
-          state.tags.push({ id: uid(), name, colorHex, createdAtMs: now, updatedAtMs: now });
+          savedTag = { id: uid(), name, colorHex, createdAtMs: now, updatedAtMs: now };
+          state.tags.push(savedTag);
         }
       }
       saveState();
+      if (window.DayMarkCloud) {
+        if (savedTag) window.DayMarkCloud.upsertTag(savedTag);
+        renamedTasks.forEach((t) => window.DayMarkCloud.upsertTask(t));
+      }
       closeModal();
       renderAll();
     }
@@ -3134,9 +3754,20 @@
   function deleteTag(tag) {
     state.tags = state.tags.filter((t) => t.id !== tag.id);
     const low = tag.name.toLowerCase();
-    state.tasks.forEach((t) => { t.tags = t.tags.filter((tn) => tn.toLowerCase() !== low); });
+    const affectedTasks = [];
+    state.tasks.forEach((t) => {
+      if (t.tags.some((tn) => tn.toLowerCase() === low)) {
+        t.tags = t.tags.filter((tn) => tn.toLowerCase() !== low);
+        t.updatedAtMs = Date.now();
+        affectedTasks.push(t);
+      }
+    });
     if (ui.selectedTagName && ui.selectedTagName.toLowerCase() === low) ui.selectedTagName = null;
     saveState();
+    if (window.DayMarkCloud) {
+      window.DayMarkCloud.deleteTag(tag.id);
+      affectedTasks.forEach((t) => window.DayMarkCloud.upsertTask(t));
+    }
     renderAll();
     showToast(`Deleted tag #${tag.name}`);
   }
@@ -3218,6 +3849,7 @@
   // ---------------------------------------------------------------------------
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (!datePickerEl.classList.contains("hidden")) { closeDatePicker(); return; }
       if (!contextMenu.classList.contains("hidden")) { closeContextMenu(); return; }
       if (!modalBackdrop.classList.contains("hidden")) { closeModal(); return; }
       quickSuggestions.classList.add("hidden");
@@ -3256,8 +3888,200 @@
     else if (ui.tab === "settings") renderSettings();
   }
 
+  // ---------------------------------------------------------------------------
+  // Firebase Auto Sync UI Bridge
+  // ---------------------------------------------------------------------------
+  let lastCloudStatus = null;
+
+  function renderCloudStatus(snap) {
+    if (!snap) return;
+    lastCloudStatus = snap;
+
+    const sideDot = document.getElementById("sidebar-sync-dot");
+    const sideLabel = document.getElementById("sidebar-sync-label");
+    const badgeDot = document.getElementById("sync-status-dot");
+    const badgeText = document.getElementById("sync-status-text");
+    const signedOutEl = document.getElementById("sync-signed-out");
+    const signedInEl = document.getElementById("sync-signed-in");
+    const avatarEl = document.getElementById("sync-user-avatar");
+    const nameEl = document.getElementById("sync-user-name");
+    const emailEl = document.getElementById("sync-user-email");
+    const autoToggle = document.getElementById("sync-auto-toggle");
+    const lastTimeEl = document.getElementById("sync-last-time");
+    const errBox = document.getElementById("sync-error-box");
+    const envHint = document.getElementById("sync-env-hint");
+
+    let dotClass = "offline";
+    let label = "Local only";
+    if (snap.user) {
+      if (!snap.autoSyncEnabled) {
+        dotClass = "offline";
+        label = "Sync paused";
+      } else if (snap.state === "syncing") {
+        dotClass = "syncing";
+        label = "Syncing…";
+      } else if (snap.state === "synced") {
+        dotClass = "synced";
+        label = "Synced";
+      } else if (snap.state === "error") {
+        dotClass = "error";
+        label = "Sync error";
+      } else {
+        dotClass = "offline";
+        label = "Connected";
+      }
+    } else if (snap.state === "syncing") {
+      dotClass = "syncing";
+      label = "Signing in…";
+    } else if (snap.state === "error") {
+      dotClass = "error";
+      label = "Sync error";
+    }
+
+    sideDot.className = `sync-dot ${dotClass}`;
+    sideLabel.textContent = label;
+    badgeDot.className = `sync-dot ${dotClass}`;
+    badgeText.textContent = label;
+
+    signedOutEl.classList.toggle("hidden", Boolean(snap.user));
+    signedInEl.classList.toggle("hidden", !snap.user);
+
+    if (snap.user) {
+      nameEl.textContent = snap.user.displayName || "Google Account";
+      emailEl.textContent = snap.user.email || "";
+      avatarEl.textContent = (snap.user.displayName || snap.user.email || "G").charAt(0).toUpperCase();
+      autoToggle.checked = Boolean(snap.autoSyncEnabled);
+      if (snap.lastSyncedAt) {
+        const tStr = new Date(snap.lastSyncedAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+        lastTimeEl.textContent = snap.autoSyncEnabled ? `Last synced at ${tStr}` : `Auto sync paused · Last synced at ${tStr}`;
+      } else {
+        lastTimeEl.textContent = snap.autoSyncEnabled ? "Automatically pushes edits and receives live updates" : "Auto sync paused";
+      }
+    }
+
+    if (snap.isFileProtocol) {
+      envHint.textContent = "Opened via file:// — run a local server (e.g. python -m http.server 8080) to enable Google Sign-In & Firebase auto sync.";
+    } else {
+      envHint.textContent = "Sign in with your Google account to sync with the ProTik Android app in real time.";
+    }
+
+    if (snap.error) {
+      errBox.textContent = snap.error;
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+  }
+
+  function populateConfigInputs(cfg) {
+    if (!cfg) return;
+    document.getElementById("fb-project-id").value = cfg.projectId || "";
+    document.getElementById("fb-database-id").value = cfg.databaseId || "";
+    document.getElementById("fb-api-key").value = cfg.apiKey || "";
+    document.getElementById("fb-auth-domain").value = cfg.authDomain || "";
+    document.getElementById("fb-app-id").value = cfg.appId || "";
+    document.getElementById("fb-sender-id").value = cfg.messagingSenderId || "";
+  }
+
+  function bindCloudBridge() {
+    if (!window.DayMarkCloud) return;
+    window.DayMarkCloud.configure({
+      onStatusChange: renderCloudStatus,
+      getLocalState: () => ({
+        folders: state.folders,
+        tags: state.tags,
+        tasks: state.tasks
+      }),
+      onRemoteSync: (colName, items) => {
+        if (!Array.isArray(items)) return;
+        if (colName === "folders") state.folders = items;
+        else if (colName === "tags") state.tags = items;
+        else if (colName === "tasks") state.tasks = items;
+        saveState();
+        renderAll();
+      }
+    });
+    populateConfigInputs(window.DayMarkCloud.getStatus().config);
+  }
+
+  document.getElementById("sidebar-sync-pill").addEventListener("click", () => {
+    setTab("settings");
+    setTimeout(() => {
+      const card = document.getElementById("settings-sync-card");
+      if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 40);
+  });
+
+  document.getElementById("btn-google-signin").addEventListener("click", () => {
+    if (!window.DayMarkCloud) {
+      showToast("Firebase module did not load. Check your internet connection.");
+      return;
+    }
+    window.DayMarkCloud.signInWithGoogle();
+  });
+
+  document.getElementById("btn-google-signout").addEventListener("click", () => {
+    if (window.DayMarkCloud) {
+      window.DayMarkCloud.signOut();
+      showToast("Signed out — local data kept safely.");
+    }
+  });
+
+  document.getElementById("btn-sync-now").addEventListener("click", () => {
+    if (window.DayMarkCloud) window.DayMarkCloud.syncNow();
+  });
+
+  document.getElementById("sync-auto-toggle").addEventListener("change", (e) => {
+    if (window.DayMarkCloud) window.DayMarkCloud.setAutoSync(e.target.checked);
+  });
+
+  const fbConfigPanel = document.getElementById("fb-config-panel");
+  const fbConfigBtn = document.getElementById("btn-toggle-fb-config");
+  fbConfigBtn.addEventListener("click", () => {
+    const hidden = fbConfigPanel.classList.toggle("hidden");
+    fbConfigBtn.textContent = hidden ? "Configure Firebase project ▾" : "Hide Firebase project config ▴";
+    if (!hidden && window.DayMarkCloud) {
+      populateConfigInputs(window.DayMarkCloud.getStatus().config);
+    }
+  });
+
+  document.getElementById("btn-fb-config-save").addEventListener("click", async () => {
+    if (!window.DayMarkCloud) return;
+    await window.DayMarkCloud.updateConfig({
+      projectId: document.getElementById("fb-project-id").value,
+      databaseId: document.getElementById("fb-database-id").value,
+      apiKey: document.getElementById("fb-api-key").value,
+      authDomain: document.getElementById("fb-auth-domain").value,
+      appId: document.getElementById("fb-app-id").value,
+      messagingSenderId: document.getElementById("fb-sender-id").value
+    });
+    showToast("Firebase config saved & reconnecting");
+  });
+
+  document.getElementById("btn-fb-config-reset").addEventListener("click", async () => {
+    if (!window.DayMarkCloud) return;
+    await window.DayMarkCloud.resetConfig();
+    populateConfigInputs(window.DayMarkCloud.getDefaultConfig());
+    showToast("Reset to default ProTik Firebase project");
+  });
+
+  window.addEventListener("daymark-cloud-ready", bindCloudBridge);
+  if (window.DayMarkCloud) bindCloudBridge();
+  else if (window.location.protocol === "file:") {
+    renderCloudStatus({
+      user: null,
+      autoSyncEnabled: true,
+      state: "offline",
+      lastSyncedAt: null,
+      error: null,
+      isFileProtocol: true
+    });
+  }
+
   applyThemeAndTypography();
   loadSavedCustomFont();
   renderAll();
   checkDueReminders();
+  void lastCloudStatus;
 })();
